@@ -10,12 +10,55 @@ import {
   SESSION_TTL_SECONDS,
   type SessionUser,
 } from './auth'
-import { createUser, ensureUsersTable, findUserByUsername } from './db'
-import { authAreaHtml, homeHtml } from './pages'
+import {
+  createComment,
+  createPost,
+  createUser,
+  ensureSchema,
+  findUserByUsername,
+  followerCount,
+  followingCount,
+  getAuthoredPostById,
+  isFollowing,
+  listComments,
+  listFeedPosts,
+  listFollowerUsers,
+  listFollowingUsers,
+  listPostsByAuthor,
+  listRepostedPosts,
+  postExists,
+  toggleFollow,
+  toggleLike,
+  toggleRepost,
+  updateProfile,
+  withCounts,
+} from './db'
+import {
+  commentHtml,
+  composerHtml,
+  followButtonHtml,
+  likeButtonHtml,
+  postArticleHtml,
+  profileHeaderHtml,
+  repostButtonHtml,
+  userRowHtml,
+} from './feed'
+import { authAreaHtml, escapeHtml, landingHtml, layoutHtml } from './pages'
 
 const app = new Hono<{ Bindings: Env }>()
 
 type AppContext = Context<{ Bindings: Env }>
+type ErrorStatus = 400 | 401 | 404 | 413 | 415
+
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
+function alert(c: AppContext, message: string, status: ErrorStatus) {
+  return c.html(`<p class="alert" role="alert">${escapeHtml(message)}</p>`, status)
+}
+
+async function currentUser(c: AppContext): Promise<SessionUser | null> {
+  return getSessionUser(c.env.KV, getCookie(c, SESSION_COOKIE))
+}
 
 async function startSession(c: AppContext, user: SessionUser): Promise<void> {
   const token = await createSession(c.env.KV, user)
@@ -36,10 +79,61 @@ async function readCredentials(c: AppContext): Promise<{ username: string; passw
   }
 }
 
+type UploadResult =
+  | { ok: true; key: string | null }
+  | { ok: false; error: string; status: 400 | 413 | 415 }
+
+async function optionalImageKey(
+  c: AppContext,
+  input: unknown,
+  userId: number,
+  prefix: string,
+): Promise<UploadResult> {
+  if (input === undefined || input === null || input === '') return { ok: true, key: null }
+  if (!(input instanceof File)) return { ok: false, error: 'Expected an image file.', status: 400 }
+  if (input.size === 0 && input.name === '') return { ok: true, key: null }
+  if (!input.type.startsWith('image/')) {
+    return { ok: false, error: 'Image must be an image file.', status: 415 }
+  }
+  if (input.size > MAX_IMAGE_BYTES) {
+    return { ok: false, error: 'Image must be 5 MB or smaller.', status: 413 }
+  }
+  const extFromName = input.name.match(/\.([a-z0-9]{1,5})$/i)?.[1]
+  const extByType: Record<string, string> = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/gif': '.gif',
+    'image/webp': '.webp',
+    'image/avif': '.avif',
+  }
+  const ext = extFromName ? `.${extFromName.toLowerCase()}` : (extByType[input.type] ?? '')
+  const key = `${prefix}/${userId}/${crypto.randomUUID()}${ext}`
+  await c.env.MEDIA.put(key, await input.arrayBuffer(), {
+    httpMetadata: { contentType: input.type },
+  })
+  return { ok: true, key }
+}
+
+function parseId(raw: string | undefined): number | null {
+  const id = Number(raw)
+  return Number.isInteger(id) && id > 0 ? id : null
+}
+
+// --- Landing / home feed ---
+
 app.get('/', async (c) => {
-  const user = await getSessionUser(c.env.KV, getCookie(c, SESSION_COOKIE))
-  return c.html(homeHtml(user))
+  const user = await currentUser(c)
+  if (!user) return c.html(landingHtml())
+
+  await ensureSchema(c.env.DB)
+  const posts = await withCounts(c.env.DB, await listFeedPosts(c.env.DB, user.id), user.id)
+  const body = `
+    ${composerHtml()}
+    <div id="feed">${posts.map(postArticleHtml).join('') || '<p class="empty">No posts yet. Follow people, or write the first one.</p>'}</div>`
+  return c.html(layoutHtml('Home', user, body))
 })
+
+// --- Auth ---
 
 app.post('/register', async (c) => {
   const { username, password } = await readCredentials(c)
@@ -50,7 +144,7 @@ app.post('/register', async (c) => {
     return c.html(authAreaHtml(null, 'Password must be at least 8 characters.'), 400)
   }
 
-  await ensureUsersTable(c.env.DB)
+  await ensureSchema(c.env.DB)
   if (await findUserByUsername(c.env.DB, username)) {
     return c.html(authAreaHtml(null, 'Username is already taken.'), 409)
   }
@@ -61,7 +155,7 @@ app.post('/register', async (c) => {
 
 app.post('/login', async (c) => {
   const { username, password } = await readCredentials(c)
-  await ensureUsersTable(c.env.DB)
+  await ensureSchema(c.env.DB)
   const user = await findUserByUsername(c.env.DB, username)
   if (!user || !(await verifyPassword(password, user.password_hash))) {
     return c.html(authAreaHtml(null, 'Invalid username or password.'), 401)
@@ -74,8 +168,200 @@ app.post('/login', async (c) => {
 app.post('/logout', async (c) => {
   await deleteSession(c.env.KV, getCookie(c, SESSION_COOKIE))
   deleteCookie(c, SESSION_COOKIE, { path: '/' })
-  return c.html(authAreaHtml(null))
+  // HTMX calls (landing page) swap a fragment; plain form posts (app pages) redirect home.
+  if (c.req.header('HX-Request')) return c.html(authAreaHtml(null))
+  return c.redirect('/')
 })
+
+// --- Media (R2) ---
+
+app.get('/media/*', async (c) => {
+  const key = decodeURIComponent(c.req.path.slice('/media/'.length))
+  if (!key) return c.text('Not found', 404)
+  const object = await c.env.MEDIA.get(key)
+  if (!object) return c.text('Not found', 404)
+  return c.body(await object.arrayBuffer(), 200, {
+    'content-type': object.httpMetadata?.contentType ?? 'application/octet-stream',
+    'cache-control': 'public, max-age=31536000, immutable',
+  })
+})
+
+// --- Posts & comments ---
+
+app.post('/posts', async (c) => {
+  const user = await currentUser(c)
+  if (!user) return alert(c, 'Please log in.', 401)
+
+  await ensureSchema(c.env.DB)
+  const body = await c.req.parseBody()
+  const content = String(body.content ?? '').trim()
+  if (content.length > 280) return alert(c, 'Posts are 280 characters or fewer.', 400)
+
+  const upload = await optionalImageKey(c, body.image, user.id, 'posts')
+  if (!upload.ok) return alert(c, upload.error, upload.status)
+  if (!content && !upload.key) return alert(c, 'Write something or attach an image.', 400)
+
+  const id = await createPost(c.env.DB, user.id, content, upload.key)
+  const authored = await getAuthoredPostById(c.env.DB, id)
+  if (!authored) return alert(c, 'Could not load the post.', 400)
+  const [enriched] = await withCounts(c.env.DB, [authored], user.id)
+  return c.html(postArticleHtml(enriched))
+})
+
+app.get('/posts/:id', async (c) => {
+  const user = await currentUser(c)
+  if (!user) return c.html(landingHtml())
+
+  await ensureSchema(c.env.DB)
+  const postId = parseId(c.req.param('id'))
+  const authored = postId ? await getAuthoredPostById(c.env.DB, postId) : null
+  if (!authored) {
+    return c.html(layoutHtml('Post not found', user, '<p class="empty">Post not found.</p>'), 404)
+  }
+
+  const [enriched] = await withCounts(c.env.DB, [authored], user.id)
+  const comments = await listComments(c.env.DB, authored.id)
+  const body = `
+    <a class="back-link" href="/">&larr; Home</a>
+    ${postArticleHtml(enriched)}
+    <form class="comment-form" hx-post="/posts/${authored.id}/comments" hx-target="#comments" hx-swap="afterbegin">
+      <input name="content" maxlength="280" required placeholder="Add a comment" aria-label="Comment" />
+      <button class="btn btn-accent btn-sm" type="submit">Reply</button>
+    </form>
+    <div id="comments">${comments.map(commentHtml).join('') || '<p class="empty">No comments yet.</p>'}</div>`
+  return c.html(layoutHtml('Post', user, body))
+})
+
+app.post('/posts/:id/comments', async (c) => {
+  const user = await currentUser(c)
+  if (!user) return alert(c, 'Please log in.', 401)
+
+  await ensureSchema(c.env.DB)
+  const postId = parseId(c.req.param('id'))
+  if (!postId || !(await postExists(c.env.DB, postId))) return alert(c, 'Post not found.', 404)
+
+  const body = await c.req.parseBody()
+  const content = String(body.content ?? '').trim()
+  if (!content) return alert(c, 'Comment cannot be empty.', 400)
+  if (content.length > 280) return alert(c, 'Comments are 280 characters or fewer.', 400)
+
+  const id = await createComment(c.env.DB, postId, user.id, content)
+  const created = (await listComments(c.env.DB, postId)).find((comment) => comment.id === id)
+  if (!created) return alert(c, 'Could not load the comment.', 400)
+  return c.html(commentHtml(created))
+})
+
+async function togglePostAction(c: AppContext, kind: 'like' | 'repost') {
+  const user = await currentUser(c)
+  if (!user) return alert(c, 'Please log in.', 401)
+
+  await ensureSchema(c.env.DB)
+  const postId = parseId(c.req.param('id'))
+  if (!postId || !(await postExists(c.env.DB, postId))) return alert(c, 'Post not found.', 404)
+
+  if (kind === 'like') {
+    await toggleLike(c.env.DB, user.id, postId)
+  } else {
+    await toggleRepost(c.env.DB, user.id, postId)
+  }
+  const authored = await getAuthoredPostById(c.env.DB, postId)
+  if (!authored) return alert(c, 'Post not found.', 404)
+  const [enriched] = await withCounts(c.env.DB, [authored], user.id)
+  return c.html(kind === 'like' ? likeButtonHtml(enriched) : repostButtonHtml(enriched))
+}
+
+app.post('/posts/:id/like', (c) => togglePostAction(c, 'like'))
+app.post('/posts/:id/repost', (c) => togglePostAction(c, 'repost'))
+
+// --- Profiles & follows ---
+
+app.get('/users/:username', async (c) => {
+  const viewer = await currentUser(c)
+  if (!viewer) return c.html(landingHtml())
+
+  await ensureSchema(c.env.DB)
+  const profile = await findUserByUsername(c.env.DB, (c.req.param('username') ?? ''))
+  if (!profile) {
+    return c.html(layoutHtml('User not found', viewer, '<p class="empty">User not found.</p>'), 404)
+  }
+
+  const [followers, following, posts, reposts, followingUsers, followerUsers] = await Promise.all([
+    followerCount(c.env.DB, profile.id),
+    followingCount(c.env.DB, profile.id),
+    withCounts(c.env.DB, await listPostsByAuthor(c.env.DB, profile.id), viewer.id),
+    withCounts(c.env.DB, await listRepostedPosts(c.env.DB, profile.id), viewer.id),
+    listFollowingUsers(c.env.DB, profile.id),
+    listFollowerUsers(c.env.DB, profile.id),
+  ])
+  const isSelf = viewer.id === profile.id
+  const isFollowingUser = !isSelf && (await isFollowing(c.env.DB, viewer.id, profile.id))
+
+  const body = `
+    <div id="profile-header">${profileHeaderHtml(profile, {
+      viewerId: viewer.id,
+      isFollowing: isFollowingUser,
+      followers,
+      following,
+    })}</div>
+    <h2 class="section-title">Posts</h2>
+    <div>${posts.map(postArticleHtml).join('') || '<p class="empty">No posts yet.</p>'}</div>
+    ${
+      reposts.length
+        ? `<h2 class="section-title">Reposts</h2><div>${reposts.map(postArticleHtml).join('')}</div>`
+        : ''
+    }
+    <h2 class="section-title">Following</h2>
+    <div>${followingUsers.map(userRowHtml).join('') || '<p class="empty">Not following anyone yet.</p>'}</div>
+    <h2 class="section-title">Followers</h2>
+    <div>${followerUsers.map(userRowHtml).join('') || '<p class="empty">No followers yet.</p>'}</div>`
+  return c.html(layoutHtml(`@${profile.username}`, viewer, body))
+})
+
+app.post('/users/:username/follow', async (c) => {
+  const user = await currentUser(c)
+  if (!user) return alert(c, 'Please log in.', 401)
+
+  await ensureSchema(c.env.DB)
+  const target = await findUserByUsername(c.env.DB, (c.req.param('username') ?? ''))
+  if (!target) return alert(c, 'User not found.', 404)
+  if (target.id === user.id) return alert(c, 'You cannot follow yourself.', 400)
+
+  const following = await toggleFollow(c.env.DB, user.id, target.id)
+  return c.html(followButtonHtml(target.username, following))
+})
+
+app.post('/profile', async (c) => {
+  const user = await currentUser(c)
+  if (!user) return alert(c, 'Please log in.', 401)
+
+  await ensureSchema(c.env.DB)
+  const body = await c.req.parseBody()
+  const displayName = String(body.display_name ?? '').trim()
+  const bio = String(body.bio ?? '').trim()
+  if (displayName.length > 50) return alert(c, 'Display name is 50 characters or fewer.', 400)
+  if (bio.length > 160) return alert(c, 'Bio is 160 characters or fewer.', 400)
+
+  const upload = await optionalImageKey(c, body.avatar, user.id, 'avatars')
+  if (!upload.ok) return alert(c, upload.error, upload.status)
+
+  await updateProfile(c.env.DB, user.id, {
+    display_name: displayName,
+    bio,
+    avatar_key: upload.key ?? undefined,
+  })
+  const refreshed = await findUserByUsername(c.env.DB, user.username)
+  if (!refreshed) return alert(c, 'Could not load your profile.', 400)
+
+  const [followers, following] = await Promise.all([
+    followerCount(c.env.DB, refreshed.id),
+    followingCount(c.env.DB, refreshed.id),
+  ])
+  return c.html(
+    profileHeaderHtml(refreshed, { viewerId: user.id, isFollowing: false, followers, following }),
+  )
+})
+
+// --- Health ---
 
 app.get('/health', async (c) => {
   const checks: Record<string, 'ok' | 'error'> = {}

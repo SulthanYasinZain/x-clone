@@ -1,62 +1,11 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import app from '../src/index'
+import { makeFakeEnv } from './fakeEnv'
 
-interface FakeUser {
-  id: number
-  username: string
-  password_hash: string
-}
-
-function makeEnv() {
-  const users = new Map<string, FakeUser>()
-  const kvStore = new Map<string, string>()
-
-  const DB = {
-    prepare: (sql: string) => {
-      const stmt = {
-        args: [] as unknown[],
-        bind(...args: unknown[]) {
-          stmt.args = args
-          return stmt
-        },
-        first: async () => {
-          if (sql.includes('FROM users')) {
-            return users.get(String(stmt.args[0])) ?? null
-          }
-          return { ok: 1 }
-        },
-        run: async () => {
-          if (sql.includes('INSERT INTO users')) {
-            const [username, password_hash] = stmt.args as [string, string]
-            const id = users.size + 1
-            users.set(username, { id, username, password_hash })
-            return { meta: { last_row_id: id } }
-          }
-          return { meta: {} }
-        },
-      }
-      return stmt
-    },
-  }
-
-  const KV = {
-    get: async (key: string) => kvStore.get(key) ?? null,
-    put: async (key: string, value: string) => {
-      kvStore.set(key, value)
-    },
-    delete: async (key: string) => {
-      kvStore.delete(key)
-    },
-  }
-
-  const MEDIA = { head: async () => null }
-  return { env: { DB, KV, MEDIA } as unknown as Env, users, kvStore }
-}
-
-let ctx: ReturnType<typeof makeEnv>
+let ctx: ReturnType<typeof makeFakeEnv>
 
 beforeEach(() => {
-  ctx = makeEnv()
+  ctx = makeFakeEnv()
 })
 
 interface RequestOptions {
@@ -66,7 +15,10 @@ interface RequestOptions {
 
 async function request(path: string, options: RequestOptions = {}) {
   const headers: Record<string, string> = {}
-  if (options.form) headers['Content-Type'] = 'application/x-www-form-urlencoded'
+  if (options.form) {
+    headers['Content-Type'] = 'application/x-www-form-urlencoded'
+    headers['HX-Request'] = 'true'
+  }
   if (options.cookie) headers.Cookie = options.cookie
   const res = await app.fetch(
     new Request(`http://localhost${path}`, {
@@ -106,7 +58,7 @@ describe('register', () => {
 
     const { text: home } = await request('/', { cookie: sessionCookie(res) })
     expect(home).toContain('@alice')
-    expect(home).toContain('hx-post="/logout"')
+    expect(home).toContain('action="/logout"')
   })
 
   it('rejects a duplicate username with 409', async () => {
