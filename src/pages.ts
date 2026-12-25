@@ -243,16 +243,16 @@ export function layoutHtml(title: string, user: SessionUser, body: string): stri
 <body>
   <div class="app-wrap">
     <header class="topbar">
-      <a class="brand-mini" href="/" aria-label="x-clone home">x</a>
+      <a class="brand-mini" href="/" hx-get="/" hx-target="#app" hx-swap="innerHTML" hx-push-url="true" aria-label="x-clone home">x</a>
       <nav class="nav">
-        <a class="nav-link" href="/">Home</a>
-        <a class="nav-link" href="/users/${escapeHtml(user.username)}">@${escapeHtml(user.username)}</a>
+        <a class="nav-link" href="/" hx-get="/" hx-target="#app" hx-swap="innerHTML" hx-push-url="true">Home</a>
+        <a class="nav-link" href="/users/${escapeHtml(user.username)}" hx-get="/users/${escapeHtml(user.username)}" hx-target="#app" hx-swap="innerHTML" hx-push-url="true">@${escapeHtml(user.username)}</a>
         <form class="inline-form" method="post" action="/logout">
           <button class="btn btn-outline btn-sm" type="submit">Log out</button>
         </form>
       </nav>
     </header>
-    <main>${body}</main>
+    <main id="app">${body}</main>
   </div>
 </body>
 </html>`

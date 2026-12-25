@@ -31,7 +31,6 @@ import {
   toggleLike,
   toggleRepost,
   updateProfile,
-  withCounts,
 } from './db'
 import {
   commentHtml,
@@ -67,6 +66,19 @@ const MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 function alert(c: AppContext, message: string, status: ErrorStatus) {
   return c.html(`<p class="alert" role="alert">${escapeHtml(message)}</p>`, status)
+}
+
+function pageResponse(
+  c: AppContext,
+  user: SessionUser,
+  title: string,
+  body: string,
+  status: 200 | 404 = 200,
+) {
+  // HTMX navigation (hx-get + hx-push-url) swaps only the body into #app;
+  // direct browser loads get the full layout.
+  if (c.req.header('HX-Request')) return c.html(body, status)
+  return c.html(layoutHtml(title, user, body), status)
 }
 
 async function currentUser(c: AppContext): Promise<SessionUser | null> {
@@ -139,11 +151,11 @@ app.get('/', async (c) => {
   if (!user) return c.html(landingHtml())
 
   await ensureSchema(c.env.DB)
-  const posts = await withCounts(c.env.DB, await listFeedPosts(c.env.DB, user.id), user.id)
+  const posts = await listFeedPosts(c.env.DB, user.id, user.id)
   const body = `
     ${composerHtml()}
     <div id="feed">${posts.map(postArticleHtml).join('') || '<p class="empty">No posts yet. Follow people, or write the first one.</p>'}</div>`
-  return c.html(layoutHtml('Home', user, body))
+  return pageResponse(c, user, 'Home', body)
 })
 
 // --- Auth ---
@@ -215,10 +227,9 @@ app.post('/posts', async (c) => {
   if (!content && !upload.key) return alert(c, 'Write something or attach an image.', 400)
 
   const id = await createPost(c.env.DB, user.id, content, upload.key)
-  const authored = await getAuthoredPostById(c.env.DB, id)
+  const authored = await getAuthoredPostById(c.env.DB, id, user.id)
   if (!authored) return alert(c, 'Could not load the post.', 400)
-  const [enriched] = await withCounts(c.env.DB, [authored], user.id)
-  return c.html(postArticleHtml(enriched))
+  return c.html(postArticleHtml(authored))
 })
 
 app.get('/posts/:id', async (c) => {
@@ -227,22 +238,21 @@ app.get('/posts/:id', async (c) => {
 
   await ensureSchema(c.env.DB)
   const postId = parseId(c.req.param('id'))
-  const authored = postId ? await getAuthoredPostById(c.env.DB, postId) : null
+  const authored = postId ? await getAuthoredPostById(c.env.DB, postId, user.id) : null
   if (!authored) {
-    return c.html(layoutHtml('Post not found', user, '<p class="empty">Post not found.</p>'), 404)
+    return pageResponse(c, user, 'Post not found', '<p class="empty">Post not found.</p>', 404)
   }
 
-  const [enriched] = await withCounts(c.env.DB, [authored], user.id)
   const comments = await listComments(c.env.DB, authored.id)
   const body = `
-    <a class="back-link" href="/">&larr; Home</a>
-    ${postArticleHtml(enriched)}
+    <a class="back-link" href="/" hx-get="/" hx-target="#app" hx-swap="innerHTML" hx-push-url="true">&larr; Home</a>
+    ${postArticleHtml(authored)}
     <form class="comment-form" hx-post="/posts/${authored.id}/comments" hx-target="#comments" hx-swap="afterbegin">
       <input name="content" maxlength="280" required placeholder="Add a comment" aria-label="Comment" />
       <button class="btn btn-accent btn-sm" type="submit">Reply</button>
     </form>
     <div id="comments">${comments.map(commentHtml).join('') || '<p class="empty">No comments yet.</p>'}</div>`
-  return c.html(layoutHtml('Post', user, body))
+  return pageResponse(c, user, 'Post', body)
 })
 
 app.post('/posts/:id/comments', async (c) => {
@@ -277,10 +287,9 @@ async function togglePostAction(c: AppContext, kind: 'like' | 'repost') {
   } else {
     await toggleRepost(c.env.DB, user.id, postId)
   }
-  const authored = await getAuthoredPostById(c.env.DB, postId)
+  const authored = await getAuthoredPostById(c.env.DB, postId, user.id)
   if (!authored) return alert(c, 'Post not found.', 404)
-  const [enriched] = await withCounts(c.env.DB, [authored], user.id)
-  return c.html(kind === 'like' ? likeButtonHtml(enriched) : repostButtonHtml(enriched))
+  return c.html(kind === 'like' ? likeButtonHtml(authored) : repostButtonHtml(authored))
 }
 
 app.post('/posts/:id/like', (c) => togglePostAction(c, 'like'))
@@ -295,14 +304,14 @@ app.get('/users/:username', async (c) => {
   await ensureSchema(c.env.DB)
   const profile = await findUserByUsername(c.env.DB, (c.req.param('username') ?? ''))
   if (!profile) {
-    return c.html(layoutHtml('User not found', viewer, '<p class="empty">User not found.</p>'), 404)
+    return pageResponse(c, viewer, 'User not found', '<p class="empty">User not found.</p>', 404)
   }
 
   const [followers, following, posts, reposts, followingUsers, followerUsers] = await Promise.all([
     followerCount(c.env.DB, profile.id),
     followingCount(c.env.DB, profile.id),
-    withCounts(c.env.DB, await listPostsByAuthor(c.env.DB, profile.id), viewer.id),
-    withCounts(c.env.DB, await listRepostedPosts(c.env.DB, profile.id), viewer.id),
+    listPostsByAuthor(c.env.DB, profile.id, viewer.id),
+    listRepostedPosts(c.env.DB, profile.id, viewer.id),
     listFollowingUsers(c.env.DB, profile.id),
     listFollowerUsers(c.env.DB, profile.id),
   ])
@@ -327,7 +336,7 @@ app.get('/users/:username', async (c) => {
     <div>${followingUsers.map(userRowHtml).join('') || '<p class="empty">Not following anyone yet.</p>'}</div>
     <h2 class="section-title">Followers</h2>
     <div>${followerUsers.map(userRowHtml).join('') || '<p class="empty">No followers yet.</p>'}</div>`
-  return c.html(layoutHtml(`@${profile.username}`, viewer, body))
+  return pageResponse(c, viewer, `@${profile.username}`, body)
 })
 
 app.post('/users/:username/follow', async (c) => {

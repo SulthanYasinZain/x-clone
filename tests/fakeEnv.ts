@@ -35,13 +35,18 @@ export function makeFakeEnv() {
   const mediaStore = new Map<string, { bytes: ArrayBuffer; contentType: string }>()
 
   const userById = (id: number) => users.find((u) => u.id === id)
-  const authored = (post: PostRow) => {
+  const authored = (post: PostRow, viewerId?: number | null) => {
     const u = userById(post.user_id)
     return {
       ...post,
       username: u?.username ?? '',
       display_name: u?.display_name ?? null,
       avatar_key: u?.avatar_key ?? null,
+      like_count: likes.filter((r) => r.post_id === post.id).length,
+      repost_count: reposts.filter((r) => r.post_id === post.id).length,
+      comment_count: comments.filter((r) => r.post_id === post.id).length,
+      liked: viewerId != null && likes.some((r) => r.post_id === post.id && r.user_id === viewerId),
+      reposted: viewerId != null && reposts.some((r) => r.post_id === post.id && r.user_id === viewerId),
     }
   }
   const publicUser = (u: FakeUserRow) => ({
@@ -92,6 +97,36 @@ export function makeFakeEnv() {
           return { ok: 1 }
         },
         all: async () => {
+          if (n.includes('count(*)') && n.includes('group by')) {
+            const tableRows = n.includes('from likes')
+              ? likes
+              : n.includes('from reposts')
+                ? reposts
+                : comments
+            const ids = bound.map(Number)
+            const results = ids
+              .filter((id) => tableRows.some((r) => r.post_id === id))
+              .map((id) => ({ post_id: id, n: tableRows.filter((r) => r.post_id === id).length }))
+            return { results }
+          }
+          if (n.includes('select post_id from likes')) {
+            const [userId, ...ids] = bound
+            const idNums = ids.map(Number)
+            return {
+              results: likes
+                .filter((r) => r.user_id === Number(userId) && idNums.includes(r.post_id))
+                .map((r) => ({ post_id: r.post_id })),
+            }
+          }
+          if (n.includes('select post_id from reposts')) {
+            const [userId, ...ids] = bound
+            const idNums = ids.map(Number)
+            return {
+              results: reposts
+                .filter((r) => r.user_id === Number(userId) && idNums.includes(r.post_id))
+                .map((r) => ({ post_id: r.post_id })),
+            }
+          }
           if (n.includes('from follows f join users')) {
             if (n.includes('on u.id = f.following_id')) {
               const rows = follows
@@ -110,7 +145,7 @@ export function makeFakeEnv() {
               .map(publicUser)
             return { results: rows }
           }
-          if (n.includes('from comments')) {
+          if (n.includes('from comments c')) {
             const rows = comments
               .filter((c) => c.post_id === Number(bound[0]))
               .sort((a, b) => a.id - b.id)
@@ -125,30 +160,33 @@ export function makeFakeEnv() {
               })
             return { results: rows }
           }
-          if (n.includes('from reposts')) {
+          if (n.includes('from reposts r')) {
             const rows = reposts
-              .filter((r) => r.user_id === Number(bound[0]))
+              .filter((r) => r.user_id === Number(bound[2]))
               .reverse()
               .map((r) => posts.find((p) => p.id === r.post_id))
               .filter((p): p is PostRow => !!p)
-              .map(authored)
+              .map((p) => authored(p, Number(bound[0])))
             return { results: rows }
           }
           if (n.includes('from posts')) {
+            const viewerId = Number(bound[0])
             let rows: PostRow[]
             if (n.includes('where p.id')) {
-              rows = posts.filter((p) => p.id === Number(bound[0]))
+              rows = posts.filter((p) => p.id === Number(bound[2]))
             } else if (n.includes('select following_id from follows')) {
-              const me = Number(bound[0])
+              const me = Number(bound[2])
               rows = posts.filter(
                 (p) => p.user_id === me || follows.some((f) => f.follower_id === me && f.following_id === p.user_id),
               )
             } else if (n.includes('where p.user_id')) {
-              rows = posts.filter((p) => p.user_id === Number(bound[0]))
+              rows = posts.filter((p) => p.user_id === Number(bound[2]))
             } else {
               rows = [...posts]
             }
-            return { results: [...rows].sort((a, b) => b.id - a.id).map(authored) }
+            return {
+              results: [...rows].sort((a, b) => b.id - a.id).map((p) => authored(p, viewerId)),
+            }
           }
           return { results: [] }
         },

@@ -248,3 +248,21 @@ describe('follow and profiles', () => {
     expect(profile).toContain('@alice')
   })
 })
+
+describe('HTMX navigation', () => {
+  it('returns only the body fragment for HX requests', async () => {
+    const alice = await register('alice')
+    const res = await app.fetch(
+      new Request('http://localhost/', { headers: { Cookie: alice, 'HX-Request': 'true' } }),
+      ctx.env,
+    )
+    const body = await res.text()
+    expect(res.status).toBe(200)
+    expect(body).not.toContain('<!doctype html>')
+    expect(body).toContain('id="feed"')
+
+    const full = await get('/', alice)
+    expect(full.text).toContain('<!doctype html>')
+    expect(full.text).toContain('id="app"')
+  })
+})

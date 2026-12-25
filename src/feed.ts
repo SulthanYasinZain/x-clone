@@ -11,10 +11,10 @@ export function avatarHtml(author: AuthorLike, size: '' | 'sm' | 'lg' = 'sm'): s
   const cls = size ? `avatar ${size}` : 'avatar'
   const href = `/users/${escapeHtml(author.username)}`
   if (author.avatar_key) {
-    return `<a class="${cls}" href="${href}"><img src="/media/${escapeHtml(author.avatar_key)}" alt="" /></a>`
+    return `<a class="${cls}" href="${href}" hx-get="${href}" hx-target="#app" hx-swap="innerHTML" hx-push-url="true"><img src="/media/${escapeHtml(author.avatar_key)}" alt="" /></a>`
   }
   const initial = escapeHtml((author.display_name || author.username).charAt(0).toUpperCase())
-  return `<a class="${cls}" href="${href}" aria-hidden="true">${initial}</a>`
+  return `<a class="${cls}" href="${href}" hx-get="${href}" hx-target="#app" hx-swap="innerHTML" hx-push-url="true" aria-hidden="true">${initial}</a>`
 }
 
 function formatTime(createdAt: string): string {
@@ -48,14 +48,14 @@ export function postArticleHtml(post: EnrichedPost): string {
   <div class="post-head">
     ${avatarHtml(post)}
     <div>
-      <a class="post-author" href="/users/${escapeHtml(post.username)}">${escapeHtml(post.display_name || post.username)}</a>
+      <a class="post-author" href="/users/${escapeHtml(post.username)}" hx-get="/users/${escapeHtml(post.username)}" hx-target="#app" hx-swap="innerHTML" hx-push-url="true">${escapeHtml(post.display_name || post.username)}</a>
       <span class="post-meta">@${escapeHtml(post.username)} &middot; ${formatTime(post.created_at)}</span>
     </div>
   </div>
   ${post.content ? `<p class="post-content">${escapeHtml(post.content)}</p>` : ''}
   ${post.image_key ? `<img class="post-image" src="/media/${escapeHtml(post.image_key)}" alt="Post image" loading="lazy" />` : ''}
   <div class="post-actions">
-    <a class="action-link" href="/posts/${post.id}" aria-label="Comments">${commentIcon}<span>${post.comment_count}</span></a>
+    <a class="action-link" href="/posts/${post.id}" hx-get="/posts/${post.id}" hx-target="#app" hx-swap="innerHTML" hx-push-url="true" aria-label="Comments">${commentIcon}<span>${post.comment_count}</span></a>
     <span id="like-${post.id}">${likeButtonHtml(post)}</span>
     <span id="repost-${post.id}">${repostButtonHtml(post)}</span>
   </div>
@@ -68,7 +68,7 @@ export function commentHtml(comment: CommentRow): string {
   <div class="post-head">
     ${avatarHtml(comment)}
     <div>
-      <a class="post-author" href="/users/${escapeHtml(comment.username)}">${escapeHtml(comment.display_name || comment.username)}</a>
+      <a class="post-author" href="/users/${escapeHtml(comment.username)}" hx-get="/users/${escapeHtml(comment.username)}" hx-target="#app" hx-swap="innerHTML" hx-push-url="true">${escapeHtml(comment.display_name || comment.username)}</a>
       <span class="post-meta">@${escapeHtml(comment.username)} &middot; ${formatTime(comment.created_at)}</span>
     </div>
   </div>
@@ -93,7 +93,7 @@ export function followButtonHtml(username: string, following: boolean): string {
 
 export function userRowHtml(user: PublicUser): string {
   return `
-<a class="user-row" href="/users/${escapeHtml(user.username)}">
+<a class="user-row" href="/users/${escapeHtml(user.username)}" hx-get="/users/${escapeHtml(user.username)}" hx-target="#app" hx-swap="innerHTML" hx-push-url="true">
   ${avatarHtml(user)}
   <span><strong>${escapeHtml(user.display_name || user.username)}</strong> <span class="muted">@${escapeHtml(user.username)}</span></span>
 </a>`
