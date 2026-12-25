@@ -88,7 +88,19 @@ const CREATE_FOLLOWS = `CREATE TABLE IF NOT EXISTS follows (
 
 // Keep in sync with migrations/. Lazy creation keeps local dev (cf/vite
 // simulated D1) working without applying migrations first.
-export async function ensureSchema(db: D1Database): Promise<void> {
+let schemaPromise: Promise<void> | null = null
+
+export function ensureSchema(db: D1Database): Promise<void> {
+  // Memoized per isolate: Workers reuse isolates across requests, so the
+  // ~11 CREATE/ALTER statements only run on the first request after a cold start.
+  schemaPromise ??= runSchema(db).catch((err) => {
+    schemaPromise = null
+    throw err
+  })
+  return schemaPromise
+}
+
+async function runSchema(db: D1Database): Promise<void> {
   await db.prepare(CREATE_USERS).run()
   // Columns added after users was first created; ignore "duplicate column".
   for (const sql of [
@@ -159,10 +171,33 @@ export async function updateProfile(
 
 // --- Posts ---
 
-const AUTHORED_SELECT = `
-  SELECT p.id, p.user_id, p.content, p.image_key, p.created_at,
-         u.username, u.display_name, u.avatar_key
-  FROM posts p JOIN users u ON u.id = p.user_id`
+const AUTHORED_COLUMNS = [
+  'p.id, p.user_id, p.content, p.image_key, p.created_at',
+  'u.username, u.display_name, u.avatar_key',
+  '(SELECT COUNT(*) FROM likes WHERE post_id = p.id) AS like_count',
+  '(SELECT COUNT(*) FROM reposts WHERE post_id = p.id) AS repost_count',
+  '(SELECT COUNT(*) FROM comments WHERE post_id = p.id) AS comment_count',
+  'EXISTS(SELECT 1 FROM likes WHERE post_id = p.id AND user_id = ?) AS liked',
+  'EXISTS(SELECT 1 FROM reposts WHERE post_id = p.id AND user_id = ?) AS reposted',
+].join(', ')
+
+const AUTHORED_SELECT = 'SELECT ' + AUTHORED_COLUMNS + ' FROM posts p JOIN users u ON u.id = p.user_id'
+
+interface CountedRow extends AuthoredPost {
+  like_count: number
+  repost_count: number
+  comment_count: number
+  liked: number | boolean
+  reposted: number | boolean
+}
+
+function toEnriched(rows: CountedRow[]): EnrichedPost[] {
+  return rows.map((row) => ({
+    ...row,
+    liked: row.liked === true || row.liked === 1,
+    reposted: row.reposted === true || row.reposted === 1,
+  }))
+}
 
 export async function createPost(
   db: D1Database,
@@ -185,45 +220,57 @@ export async function postExists(db: D1Database, postId: number): Promise<boolea
 export async function getAuthoredPostById(
   db: D1Database,
   postId: number,
-): Promise<AuthoredPost | null> {
+  viewerId: number | null,
+): Promise<EnrichedPost | null> {
   const { results } = await db
-    .prepare(`${AUTHORED_SELECT} WHERE p.id = ?`)
-    .bind(postId)
-    .all<AuthoredPost>()
-  return results[0] ?? null
+    .prepare(AUTHORED_SELECT + ' WHERE p.id = ?')
+    .bind(viewerId, viewerId, postId)
+    .all<CountedRow>()
+  return toEnriched(results)[0] ?? null
 }
 
-export async function listFeedPosts(db: D1Database, userId: number): Promise<AuthoredPost[]> {
+export async function listFeedPosts(
+  db: D1Database,
+  userId: number,
+  viewerId: number | null,
+): Promise<EnrichedPost[]> {
   const { results } = await db
     .prepare(
-      `${AUTHORED_SELECT}
-       WHERE p.user_id = ? OR p.user_id IN (SELECT following_id FROM follows WHERE follower_id = ?)
-       ORDER BY p.id DESC LIMIT 50`,
+      AUTHORED_SELECT +
+        ' WHERE p.user_id = ? OR p.user_id IN (SELECT following_id FROM follows WHERE follower_id = ?)' +
+        ' ORDER BY p.id DESC LIMIT 50',
     )
-    .bind(userId, userId)
-    .all<AuthoredPost>()
-  return results
+    .bind(viewerId, viewerId, userId, userId)
+    .all<CountedRow>()
+  return toEnriched(results)
 }
 
-export async function listPostsByAuthor(db: D1Database, authorId: number): Promise<AuthoredPost[]> {
+export async function listPostsByAuthor(
+  db: D1Database,
+  authorId: number,
+  viewerId: number | null,
+): Promise<EnrichedPost[]> {
   const { results } = await db
-    .prepare(`${AUTHORED_SELECT} WHERE p.user_id = ? ORDER BY p.id DESC LIMIT 50`)
-    .bind(authorId)
-    .all<AuthoredPost>()
-  return results
+    .prepare(AUTHORED_SELECT + ' WHERE p.user_id = ? ORDER BY p.id DESC LIMIT 50')
+    .bind(viewerId, viewerId, authorId)
+    .all<CountedRow>()
+  return toEnriched(results)
 }
 
-export async function listRepostedPosts(db: D1Database, userId: number): Promise<AuthoredPost[]> {
+export async function listRepostedPosts(
+  db: D1Database,
+  userId: number,
+  viewerId: number | null,
+): Promise<EnrichedPost[]> {
   const { results } = await db
     .prepare(
-      `SELECT p.id, p.user_id, p.content, p.image_key, p.created_at,
-              u.username, u.display_name, u.avatar_key
-       FROM reposts r JOIN posts p ON p.id = r.post_id JOIN users u ON u.id = p.user_id
-       WHERE r.user_id = ? ORDER BY r.id DESC LIMIT 50`,
+      'SELECT ' + AUTHORED_COLUMNS +
+        ' FROM reposts r JOIN posts p ON p.id = r.post_id JOIN users u ON u.id = p.user_id' +
+        ' WHERE r.user_id = ? ORDER BY r.id DESC LIMIT 50',
     )
-    .bind(userId)
-    .all<AuthoredPost>()
-  return results
+    .bind(viewerId, viewerId, userId)
+    .all<CountedRow>()
+  return toEnriched(results)
 }
 
 // --- Comments ---
@@ -293,27 +340,6 @@ export const toggleLike = (db: D1Database, userId: number, postId: number) =>
 
 export const toggleRepost = (db: D1Database, userId: number, postId: number) =>
   togglePostRow(db, 'reposts', userId, postId)
-
-export async function withCounts(
-  db: D1Database,
-  posts: AuthoredPost[],
-  viewerId: number | null,
-): Promise<EnrichedPost[]> {
-  return Promise.all(
-    posts.map(async (post) => ({
-      ...post,
-      like_count: await countWhere(db, 'SELECT COUNT(*) AS n FROM likes WHERE post_id = ?', post.id),
-      repost_count: await countWhere(db, 'SELECT COUNT(*) AS n FROM reposts WHERE post_id = ?', post.id),
-      comment_count: await countWhere(db, 'SELECT COUNT(*) AS n FROM comments WHERE post_id = ?', post.id),
-      liked: viewerId
-        ? await existsRow(db, 'SELECT user_id FROM likes WHERE user_id = ? AND post_id = ?', viewerId, post.id)
-        : false,
-      reposted: viewerId
-        ? await existsRow(db, 'SELECT user_id FROM reposts WHERE user_id = ? AND post_id = ?', viewerId, post.id)
-        : false,
-    })),
-  )
-}
 
 // --- Follows ---
 
