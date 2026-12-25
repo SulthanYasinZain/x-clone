@@ -44,8 +44,21 @@ import {
   userRowHtml,
 } from './feed'
 import { authAreaHtml, escapeHtml, landingHtml, layoutHtml } from './pages'
+import { rateLimit, requestLogger, securityHeaders } from './security'
 
 const app = new Hono<{ Bindings: Env }>()
+
+app.use('*', securityHeaders)
+app.use('*', requestLogger)
+app.use('/login', rateLimit('login', 5, 60))
+app.use('/register', rateLimit('register', 5, 60))
+const writeLimit = rateLimit('write', 60, 60)
+app.use('/posts', writeLimit)
+app.use('/posts/:id/comments', writeLimit)
+app.use('/posts/:id/like', writeLimit)
+app.use('/posts/:id/repost', writeLimit)
+app.use('/users/:username/follow', writeLimit)
+app.use('/profile', writeLimit)
 
 type AppContext = Context<{ Bindings: Env }>
 type ErrorStatus = 400 | 401 | 404 | 413 | 415

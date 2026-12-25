@@ -113,3 +113,21 @@ jobs:
         uses: gitleaks/gitleaks-action@v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  zap:
+    name: OWASP ZAP (DAST)
+    # Baseline scan needs a deployed URL. Set the ZAP_TARGET_URL repository
+    # variable (Settings > Variables) to your production/staging URL to enable.
+    if: ${{ vars.ZAP_TARGET_URL != '' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: ZAP Baseline Scan
+        uses: zaproxy/action-baseline@v0.15.0
+        with:
+          target: ${{ vars.ZAP_TARGET_URL }}
+          fail_action: true
+          allow_issue_writing: false
