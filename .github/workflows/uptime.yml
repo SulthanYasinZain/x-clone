@@ -11,11 +11,10 @@ permissions:
 jobs:
   health:
     name: Health Check
-    if: ${{ vars.HEALTH_URL != '' }}
     runs-on: ubuntu-latest
 
     env:
-      HEALTH_URL: ${{ vars.HEALTH_URL }}
+      HEALTH_URL: ${{ vars.HEALTH_URL || 'https://x.sulthanyasin.dev/health' }}
 
     steps:
       - name: Check /health
