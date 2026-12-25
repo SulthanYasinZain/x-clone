@@ -128,5 +128,6 @@ jobs:
         uses: zaproxy/action-baseline@v0.15.0
         with:
           target: ${{ vars.ZAP_TARGET_URL || 'https://x.sulthanyasin.dev' }}
-          fail_action: false
+          fail_action: true
           allow_issue_writing: false
+          cmd_options: '-I'
