@@ -113,3 +113,21 @@ jobs:
         uses: gitleaks/gitleaks-action@v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  zap:
+    name: OWASP ZAP (DAST)
+    # Scans the production deployment by default; override the target by
+    # setting the ZAP_TARGET_URL repository variable (Settings > Variables).
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: ZAP Baseline Scan
+        uses: zaproxy/action-baseline@v0.15.0
+        with:
+          target: ${{ vars.ZAP_TARGET_URL || 'https://x.sulthanyasin.dev' }}
+          fail_action: true
+          allow_issue_writing: false
+          cmd_options: '-I'

@@ -1,0 +1,25 @@
+name: Uptime
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    name: Health Check
+    runs-on: ubuntu-latest
+
+    env:
+      HEALTH_URL: ${{ vars.HEALTH_URL || 'https://x.sulthanyasin.dev/health' }}
+
+    steps:
+      - name: Check /health
+        run: |
+          set -euo pipefail
+          body=$(curl -fsS --max-time 30 "$HEALTH_URL")
+          echo "$body"
+          echo "$body" | grep -q '"status":"ok"'
